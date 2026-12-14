@@ -28,7 +28,7 @@ from PIL import Image
 from vector_director.director import llm as LLM
 from vector_director.director.pipeline import DEVANAGARI, LANGS, N, Run, S, arr, en, name_key, obj
 
-IMAGE_MODEL = "gpt-image-1.5"
+IMAGE_MODEL = os.environ.get("VD_IMAGE_MODEL", "gpt-image-2")         # what Guru's OpenAI key has (13 Dec 2026)
 FLASH_IMAGE = "gemini-3.1-flash-image"                 # what Guru allows on Low budget (no transparent background)
 
 
