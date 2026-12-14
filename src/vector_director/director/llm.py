@@ -4,8 +4,15 @@ A task names a prompt file (director/prompts/<task>.md, with {{var}} slots) and 
 Gemini's format (OBJECT, STRING, ... in upper case). The answer is JSON in that shape.
 
 Cost rules:
+  - Every call goes through Guru's model door (GURU_MODEL_URL, default http://127.0.0.1:8000/v1, with the app token
+    in ~/.guru/board/sadhu.env): Guru checks it against its budget (a daily cap; on Low budget expensive models are
+    swapped for a cheap one), makes it with its own keys and records its cost. No provider key is needed here. A
+    refusal at the daily cap stops the batch at once (BudgetCap). Calling Gemini or OpenAI directly happens only when
+    VD_PROVIDERS names them.
   - Every answer is cached on disk by (prompt text, schema, model), so asking again is free.
-  - Gemini first: the cheap model for small tasks (GEMINI_LITE_MODEL, if set), the main model otherwise.
+  - Through Guru: Gemini (GEMINI_TEXT_MODEL) for every task, the documentary's breakdown too unless VD_DOC_MODEL says
+    otherwise.
+  - Directly (VD_PROVIDERS=gemini,openai): Gemini first: the cheap model for small tasks (GEMINI_LITE_MODEL, if set), the main model otherwise.
   - A failed call (rate limit, server error, unreadable JSON) is tried once more on Gemini after a pause.
   - OpenAI only after that, and only if OPENAI_API_KEY is set (model: OPENAI_MODEL).
   - Each call, prompt and answer included, goes to runs/<project>/calls.jsonl: the data to train on.
@@ -26,15 +33,40 @@ RUNS = os.environ.get("VD_RUNS", "runs")
 MAIN = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LITE = os.environ.get("GEMINI_LITE_MODEL", MAIN)
 OPENAI = os.environ.get("OPENAI_MODEL", "gpt-5-mini")
+# a documentary's breakdown (director/documentary.py) is written by a stronger model: its facts are taught
+DOC_MODEL = os.environ.get("VD_DOC_MODEL", "gpt-5.5")
+# who is called: "guru" (the default: Guru's model door), or "gemini,openai" to call them directly
+PROVIDERS = [p.strip() for p in os.environ.get("VD_PROVIDERS", "guru").split(",") if p.strip()]
+GURU_URL = os.environ.get("GURU_MODEL_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+GURU_TOKEN_FILE = os.path.expanduser(os.environ.get("VD_GURU_TOKEN_FILE", "~/.guru/board/sadhu.env"))
 # tasks small enough for the cheapest model
-LITE_TASKS = {"look", "room", "land", "repair", "dress", "pick"}
+LITE_TASKS = {"look", "animal", "repair", "set_first", "set_return", "pick"}
 # how hard the model thinks before answering: thinking is most of the time and output tokens of a
-# small pick-from-a-menu answer, so only the story and the plan get the model's default
-THINK = {"look": "low", "room": "low", "land": "low", "repair": "low", "scene": "low", "direct": "low", "dress": "low", "pick": "low"}
+# small pick-from-a-menu answer, so only the story, the breakdown and the casting get the model's default
+THINK = {"doc_outline": "medium", "doc_shot": "medium", "look": "low", "animal": "low", "repair": "low", "scene": "low", "direct": "low", "set_first": "low", "set_return": "low", "pick": "low"}
 
 
 class LLMError(Exception):
     pass
+
+
+class BudgetCap(LLMError):
+    """Guru refused: today's model budget is spent. The batch stops; nothing is retried."""
+
+
+def guru_token():
+    """The app token for Guru's door: GURU_MODEL_TOKEN, else GURU_MCP_TOKEN in the token file. Never logged."""
+    if os.environ.get("GURU_MODEL_TOKEN"):
+        return os.environ["GURU_MODEL_TOKEN"]
+    try:
+        with open(GURU_TOKEN_FILE) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k == "GURU_MCP_TOKEN" and v:
+                    return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
 
 
 def fill(task, vars):
@@ -89,11 +121,30 @@ def call_openai(model, prompt, schema, temperature, think=None):
     data = post("https://api.openai.com/v1/chat/completions",
                 {"model": model, "messages": [{"role": "user", "content": prompt}],
                  "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": to_json_schema(schema), "strict": False}},
-                 **({"reasoning_effort": "low"} if think else {})},
+                 **({"reasoning_effort": think} if think else {})},
                 {"authorization": "Bearer " + os.environ["OPENAI_API_KEY"]})
     u = data.get("usage", {})
     return json.loads(data["choices"][0]["message"]["content"]), {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0),
                                                                  "cachedIn": (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)}
+
+
+def call_guru(model, prompt, schema, temperature, think=None):
+    """The same JSON call as call_openai, through Guru's door (model as provider/model, e.g. gemini/gemini-3.8-flash)."""
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": temperature,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": to_json_schema(schema), "strict": False}},
+            **({"reasoning_effort": think} if think else {})}
+    try:
+        data = post(GURU_URL + "/chat/completions", body, {"authorization": "Bearer " + (guru_token() or "")})
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        e.body_text = text
+        if e.code == 429 and "guru_budget_cap" in text:
+            raise BudgetCap("Guru's daily model budget is spent: " + text[:300]) from None
+        raise
+    u = data.get("usage", {})
+    return json.loads(data["choices"][0]["message"]["content"]), {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0),
+                                                                 "cachedIn": (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+                                                                 "via": (data.get("guru") or {}).get("model", model)}
 
 
 def retry_after(e):
@@ -127,18 +178,30 @@ def log(project, entry):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def chain_names(chain):
+    return {p for p, _, _ in chain}
+
+
 def run(task, vars, schema, project=None, temperature=0.7, only=None):
     """-> {"data", "provider", "model", "cached", "usage", "tries"}; raises LLMError when every provider failed.
     only: "gemini" or "openai" to use just that provider (for testing the fallback)."""
     prompt = fill(task, vars)
     model = LITE if task in LITE_TASKS else MAIN
     chain = []
-    if os.environ.get("GEMINI_API_KEY") and only != "openai":
+    if "guru" in PROVIDERS and guru_token():
+        m = "gemini/" + model
+        if task.startswith("doc_") and os.environ.get("VD_DOC_MODEL"):
+            m = DOC_MODEL if "/" in DOC_MODEL else ("openai/" + DOC_MODEL if DOC_MODEL.startswith("gpt") else "gemini/" + DOC_MODEL)
+        chain += [("guru", m, 0), ("guru", m, 4)]
+    if os.environ.get("GEMINI_API_KEY") and only != "openai" and "gemini" in PROVIDERS:
         chain += [("gemini", model, 0), ("gemini", model, 4)]          # (provider, model, seconds to wait first)
-    if os.environ.get("OPENAI_API_KEY") and only != "gemini":
-        chain.append(("openai", OPENAI, 0))
+    if os.environ.get("OPENAI_API_KEY") and only != "gemini" and "openai" in PROVIDERS:
+        m = DOC_MODEL if task.startswith("doc_") else OPENAI
+        chain.append(("openai", m, 0))
+        if "gemini" not in chain_names(chain):
+            chain.append(("openai", m, 3))                         # OpenAI alone: once more after a dropped connection
     if not chain:
-        raise LLMError("no GEMINI_API_KEY or OPENAI_API_KEY in the environment of vd serve")
+        raise LLMError(f"no token for Guru's model door ({GURU_TOKEN_FILE}), and no provider named in VD_PROVIDERS")
 
     os.makedirs(CACHE, exist_ok=True)
     tries, asked_wait = [], 0
@@ -155,7 +218,11 @@ def run(task, vars, schema, project=None, temperature=0.7, only=None):
             asked_wait = 0
         t0 = time.time()
         try:
-            data, usage = (call_gemini if provider == "gemini" else call_openai)(m, prompt, schema, temperature, THINK.get(task))
+            call = {"gemini": call_gemini, "openai": call_openai, "guru": call_guru}[provider]
+            data, usage = call(m, prompt, schema, temperature, THINK.get(task))
+        except BudgetCap as e:
+            log(project, {"t": time.time(), "task": task, "provider": provider, "model": m, "error": str(e)[:300]})
+            raise
         except Exception as e:  # noqa: BLE001                      # rate limit, server error, bad JSON: next in line
             asked_wait = retry_after(e) or 0
             tries.append(f"{provider} {m}: {why(e)}")
