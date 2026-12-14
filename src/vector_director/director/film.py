@@ -19,14 +19,55 @@ import math
 import os
 import re
 import shutil
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from PIL import Image
 
+from vector_director.director import llm as LLM
 from vector_director.director.pipeline import DEVANAGARI, LANGS, N, Run, S, arr, en, name_key, obj
 
-IMAGE_MODEL = "gpt-image-1.5"
+IMAGE_MODEL = os.environ.get("VD_IMAGE_MODEL", "gpt-image-2")         # what Guru's OpenAI key has (13 Dec 2026)
+FLASH_IMAGE = "gemini-3.1-flash-image"                 # what Guru allows on Low budget (no transparent background)
+
+
+class LowBudget(RuntimeError):
+    """Guru refused a paid picture on Low budget (402 guru_low_budget)."""
+
+
+def guru(path: str, body: dict) -> dict:
+    """One picture call through Guru's model door (F5 decision 5): Guru holds the keys and the budget."""
+    req = urllib.request.Request(LLM.GURU_URL + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"content-type": "application/json", "authorization": "Bearer " + (LLM.guru_token() or "")})
+    try:
+        with urllib.request.urlopen(req, timeout=280) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        if e.code == 429 and "guru_budget_cap" in text:
+            raise LLM.BudgetCap("Guru's daily model budget is spent") from None
+        if e.code == 402 and "guru_low_budget" in text:
+            raise LowBudget("Guru is on Low budget: no OpenAI pictures now") from None
+        raise
+
+
+def picture(prompt: str, size: str, clear: bool) -> bytes:
+    """OpenAI's picture through Guru; on Low budget Gemini's Flash picture instead (not for a transparent piece)."""
+    body = {"model": IMAGE_MODEL, "prompt": prompt, "size": size, "quality": "medium", "n": 1, **({"background": "transparent", "output_format": "png"} if clear else {})}
+    try:
+        return base64.b64decode(guru("/images/generations", body)["data"][0]["b64_json"])
+    except LowBudget:
+        if clear:
+            raise
+    w, h = (int(x) for x in size.split("x"))
+    reply = guru(f"/gemini/models/{FLASH_IMAGE}:generateContent", {"contents": [{"parts": [{"text": prompt}]}],
+                 "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "3:2" if w > h else "1:1"}}})
+    for part in reply["candidates"][0]["content"]["parts"]:
+        data = part.get("inlineData") or part.get("inline_data")
+        if data:
+            return base64.b64decode(data["data"])
+    raise RuntimeError("Gemini painted nothing")
 STYLE = "Simple flat-colour cartoon, like a modern 2D animated TV series: big clean shapes, few details, a limited palette, soft gradient shading only, thin dark ink outlines. It sits beside smooth, simple 3D cartoon characters. No text, no people."
 FAR_RULE = "A background seen straight on from eye level. It fills the whole picture and repeats nothing important at the edges. The bottom edge of the picture is exactly where it meets the ground: show no floor or ground at all."
 PIECE_RULE = "One object alone, seen exactly straight on from eye level, so its top surface isn't visible, on a fully transparent background. Nothing beneath it: no ground, floor, grass, rubble or shadow."
@@ -70,10 +111,7 @@ def paint(path: Path, prompt: str, size: str, clear: bool = False) -> int:
     "Paints one layer, unless it's already there. -> how many images this paid for."
     if path.exists():
         return 0
-    body = {"model": IMAGE_MODEL, "prompt": f"{prompt}\n\n{STYLE}", "size": size, "quality": "medium", "n": 1, **({"background": "transparent", "output_format": "png"} if clear else {})}
-    req = urllib.request.Request("https://api.openai.com/v1/images/generations", data=json.dumps(body).encode(), headers={"content-type": "application/json", "authorization": "Bearer " + os.environ["OPENAI_API_KEY"]})
-    with urllib.request.urlopen(req, timeout=280) as r:
-        raw = base64.b64decode(json.load(r)["data"][0]["b64_json"])
+    raw = picture(f"{prompt}\n\n{STYLE}", size, clear)
     tmp = path.with_suffix(".png.tmp")
     tmp.write_bytes(raw)
     img = Image.open(tmp)
